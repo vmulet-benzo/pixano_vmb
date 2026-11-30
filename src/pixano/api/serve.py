@@ -9,6 +9,7 @@ import warnings
 from functools import lru_cache
 from importlib.resources import files
 from pathlib import Path
+from socket import socket as Socket
 
 import fastapi
 import uvicorn
@@ -18,6 +19,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
 from pixano.api.display import display_cli, display_colab, display_ipython
+from pixano.api.io_events import IMPORT_EVENTS
 from pixano.api.main import create_app
 from pixano.api.routers import API_PREFIXES
 from pixano.api.settings import Settings, get_settings
@@ -54,6 +56,25 @@ NON_SPA_PREFIXES = (
     "/redoc",
     "/openapi.json",
 )
+# How long the server, once asked to stop, waits for the requests in flight before it cancels them.
+# The server ends the import event streams itself (`EventStreamEndingServer`); what nothing ends, such
+# as a stream of the processing jobs (`/jobs/events`), would otherwise keep it from stopping, even at a
+# second Ctrl+C. uvicorn takes this bound from 0.22.0.
+GRACEFUL_SHUTDOWN_TIMEOUT_S = 5
+
+
+class EventStreamEndingServer(uvicorn.Server):
+    """uvicorn's server, which ends the import event streams as soon as it starts to stop.
+
+    Asked to stop, uvicorn waits for every response in flight. A `GET /io/events` stream never ends by
+    itself, and every tab of the legacy app follows one: left to the graceful shutdown bound, each would
+    hold the server for the whole bound, then be cancelled with an error and a traceback in the log.
+    """
+
+    async def shutdown(self, sockets: list[Socket] | None = None) -> None:
+        """End the import event streams, then stop as uvicorn does."""
+        IMPORT_EVENTS.end_streams()
+        await super().shutdown(sockets=sockets)
 
 
 def serves_new_ui(new_ui_enabled: bool, ui_version_cookie: str | None) -> bool:
@@ -223,8 +244,10 @@ class App:
                 hash_url = f"{hash_url}?{request.url.query}"
             return RedirectResponse(url=hash_url, status_code=307)
 
-        self.config = uvicorn.Config(self.app, host=host, port=port)
-        self.server = uvicorn.Server(self.config)
+        self.config = uvicorn.Config(
+            self.app, host=host, port=port, timeout_graceful_shutdown=GRACEFUL_SHUTDOWN_TIMEOUT_S
+        )
+        self.server = EventStreamEndingServer(self.config)
 
         # Serve app
         task_functions[self.get_env()](self.server.serve())  # type: ignore[operator]

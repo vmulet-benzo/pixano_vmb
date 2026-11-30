@@ -4,16 +4,40 @@
 # License: CECILL-C
 # =====================================
 
+import asyncio
+import threading
+import time
+from collections.abc import AsyncIterator
 from pathlib import Path
 
+import fastapi
+import httpx
 import pytest
+from fastapi.responses import StreamingResponse
 from fastapi.testclient import TestClient
 
 from pixano.api import serve
+from pixano.api.routers.data_io import IMPORT_EVENTS_RETRY_MS
 
 
 NEW_UI_TITLE = "<title>Pixano v1.0</title>"
 LEGACY_UI_TITLE = "<title>Pixano</title>"
+
+# Lets the system choose a free port for a server a test runs.
+ANY_FREE_PORT = 0
+SERVER_START_TIMEOUT_S = 10.0
+POLL_INTERVAL_S = 0.05
+
+# A grace short enough for a test to wait for it, and how much longer than it a stop may take.
+SHORT_GRACEFUL_SHUTDOWN_S = 1
+STOP_MARGIN_S = 5.0
+
+# A grace far longer than a stop may take: a server that stops within STOP_MARGIN_S did not wait for it.
+LONG_GRACEFUL_SHUTDOWN_S = 60
+
+# A stream that nothing ends as the server stops, as the stream of the processing jobs is.
+NEVER_ENDING_PATH = "/test-never-ending-stream"
+NEVER_ENDING_FIRST_LINE = "started"
 
 
 def _serve_bundles(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
@@ -176,3 +200,82 @@ def test_serves_new_ui_needs_both_the_setting_and_the_request(
     new_ui_enabled: bool, ui_version_cookie: str | None, expected: bool
 ):
     assert serve.serves_new_ui(new_ui_enabled, ui_version_cookie) is expected
+
+
+def _app(tmp_path: Path) -> serve.App:
+    """The app of an empty data directory, on a port the system chooses, not yet serving."""
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    return serve.App(data_dir=str(data_dir), port=ANY_FREE_PORT)
+
+
+def _start(pixano: serve.App) -> tuple[threading.Thread, int]:
+    """Serve the app in a thread of its own, as `pixano server run` serves it; return the thread and the port."""
+    thread = threading.Thread(target=pixano.server.run, name="serve-test-server", daemon=True)
+    thread.start()
+    deadline = time.monotonic() + SERVER_START_TIMEOUT_S
+    while not pixano.server.started:
+        assert thread.is_alive() and time.monotonic() < deadline, "the server did not start"
+        time.sleep(POLL_INTERVAL_S)
+    return thread, pixano.server.servers[0].sockets[0].getsockname()[1]
+
+
+def _serve_a_never_ending_stream(app: fastapi.FastAPI) -> None:
+    """Add a route whose answer never ends, and that nothing ends as the server stops."""
+
+    async def body() -> AsyncIterator[str]:
+        yield f"{NEVER_ENDING_FIRST_LINE}\n"
+        await asyncio.Event().wait()
+
+    async def never_ending_stream() -> StreamingResponse:
+        return StreamingResponse(body(), media_type="text/plain")
+
+    app.add_api_route(NEVER_ENDING_PATH, never_ending_stream, methods=["GET"])
+    # Ahead of the app's catch-all route, which answers every other path with the UI.
+    app.router.routes.insert(0, app.router.routes.pop())
+
+
+def test_the_server_ends_the_import_event_streams_as_it_stops(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Asked to stop, the server ends each import event stream itself, at once and without an error.
+
+    Every tab of the legacy app follows one. Left for the bound to cancel, each would hold the server
+    for the whole bound, then log an error and a traceback.
+    """
+    _serve_bundles(tmp_path, monkeypatch)
+    monkeypatch.setattr(serve, "GRACEFUL_SHUTDOWN_TIMEOUT_S", LONG_GRACEFUL_SHUTDOWN_S)
+    pixano = _app(tmp_path)
+    thread, port = _start(pixano)
+
+    with httpx.stream("GET", f"http://127.0.0.1:{port}/io/events", timeout=STOP_MARGIN_S) as stream:
+        # Held until the end: a line iterator collected early closes the connection, and the server
+        # would see the client leave.
+        lines = stream.iter_lines()
+        assert next(lines) == f"retry: {IMPORT_EVENTS_RETRY_MS}"
+        pixano.server.should_exit = True  # what the first Ctrl+C does
+        # Raises if the stream is cut instead of ended, or times out if it never ends.
+        rest = list(lines)
+    thread.join(STOP_MARGIN_S)
+
+    assert rest == [""], "the blank line that ends the first message, then the end of the stream"
+    assert not thread.is_alive(), "the server is still waiting for the stream to end"
+
+
+def test_the_server_stops_within_its_bound_while_a_request_never_ends(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """What nothing ends as the server stops, such as the stream of the processing jobs, is cut at the bound.
+
+    Without the bound, one tab left open on such a stream kept `pixano server run` from stopping,
+    even at a second Ctrl+C.
+    """
+    _serve_bundles(tmp_path, monkeypatch)
+    monkeypatch.setattr(serve, "GRACEFUL_SHUTDOWN_TIMEOUT_S", SHORT_GRACEFUL_SHUTDOWN_S)
+    pixano = _app(tmp_path)
+    _serve_a_never_ending_stream(pixano.app)
+    thread, port = _start(pixano)
+
+    with httpx.stream("GET", f"http://127.0.0.1:{port}{NEVER_ENDING_PATH}", timeout=SERVER_START_TIMEOUT_S) as stream:
+        lines = stream.iter_lines()
+        assert next(lines) == NEVER_ENDING_FIRST_LINE
+        pixano.server.should_exit = True  # what the first Ctrl+C does
+        thread.join(SHORT_GRACEFUL_SHUTDOWN_S + STOP_MARGIN_S)
+
+        assert not thread.is_alive(), "the server is still waiting for the request to end"
