@@ -107,3 +107,106 @@ export async function getIoJob(jobId: string): Promise<IoJobResponse> {
 export async function cancelIoJob(jobId: string): Promise<IoJobResponse> {
   return requestJson<IoJobResponse>(`/io/jobs/${jobId}/cancel`, { method: "POST" }, "cancelIoJob");
 }
+
+// ─── Import events ─────────────────────────────────────────────────────────────
+
+/** The name of the server-sent event that carries an import job's change of state. */
+export const IMPORT_EVENT_TYPE = "import";
+
+/** The states an import job's events report: its run starting, and how it ended. */
+export const IMPORT_EVENT_STATUSES = ["running", "done", "error", "cancelled"] as const;
+export type ImportEventStatus = (typeof IMPORT_EVENT_STATUSES)[number];
+
+/** How an import writes its dataset. */
+export const IMPORT_MODES = ["create", "add", "overwrite"] as const;
+export type ImportMode = (typeof IMPORT_MODES)[number];
+
+/** The table whose count is the number of records an import wrote. */
+const RECORDS_TABLE = "records";
+
+/** An import job's change of state, as `GET /io/events` sends it. */
+export type ImportEvent = {
+  job_id: string;
+  status: ImportEventStatus;
+  /** The dataset's identifier — what the explorer's route names it by — once the job is done. */
+  dataset_id: string | null;
+  /** The dataset's name, as the import asked for it. */
+  dataset_name: string | null;
+  mode: ImportMode | null;
+  /** The rows the import wrote, by table. */
+  table_counts: Record<string, number>;
+  /** The records the import wrote, when known: `table_counts.records`. */
+  records: number | null;
+  /** Why the import failed, when it did. */
+  error: string | null;
+  /** When the state changed, in Unix seconds. */
+  at: number | null;
+};
+
+/**
+ * Read the data of an `import` event.
+ *
+ * An event that names no job, or no state among `IMPORT_EVENT_STATUSES`, is malformed: null, for
+ * the caller to ignore. Any other field of an unexpected type is read as unknown — null, or no
+ * counts — rather than losing the whole event: what the event says of its job is still true.
+ */
+export function parseImportEvent(data: string): ImportEvent | null {
+  let payload: unknown;
+  try {
+    payload = JSON.parse(data);
+  } catch {
+    return null;
+  }
+  if (typeof payload !== "object" || payload === null || Array.isArray(payload)) return null;
+  const fields = payload as Record<string, unknown>;
+  const jobId = textOrNull(fields.job_id);
+  if (jobId === null || !isOneOf(IMPORT_EVENT_STATUSES, fields.status)) return null;
+  const tableCounts = countsOf(fields.table_counts);
+  return {
+    job_id: jobId,
+    status: fields.status,
+    dataset_id: textOrNull(fields.dataset_id),
+    dataset_name: textOrNull(fields.dataset_name),
+    mode: isOneOf(IMPORT_MODES, fields.mode) ? fields.mode : null,
+    table_counts: tableCounts,
+    records: countOrNull(fields.records) ?? tableCounts[RECORDS_TABLE] ?? null,
+    error: textOrNull(fields.error),
+    at: typeof fields.at === "number" && Number.isFinite(fields.at) ? fields.at : null,
+  };
+}
+
+/**
+ * Open the stream of the import events of this server.
+ *
+ * One stream per tab is enough for every page: browsers allow few concurrent connections per host.
+ * It reconnects on its own after an outage, but replays nothing it missed: a client that
+ * reconnects must read what it shows again.
+ */
+export function openImportEventStream(): EventSource {
+  return new EventSource("/io/events");
+}
+
+function isOneOf<T extends string>(values: readonly T[], value: unknown): value is T {
+  return typeof value === "string" && (values as readonly string[]).includes(value);
+}
+
+/** A non-empty string, or null. */
+function textOrNull(value: unknown): string | null {
+  return typeof value === "string" && value !== "" ? value : null;
+}
+
+/** A count — a whole number, zero or more —, or null. */
+function countOrNull(value: unknown): number | null {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0 ? value : null;
+}
+
+/** The counts of an object of counts by table, leaving out what is not a count. */
+function countsOf(value: unknown): Record<string, number> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return {};
+  const counts: Record<string, number> = {};
+  for (const [table, count] of Object.entries(value)) {
+    const known = countOrNull(count);
+    if (known !== null) counts[table] = known;
+  }
+  return counts;
+}

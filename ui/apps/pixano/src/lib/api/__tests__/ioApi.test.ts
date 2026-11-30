@@ -14,6 +14,8 @@ import {
   getImportStatisticsOffer,
   getIoJob,
   listIoFormats,
+  openImportEventStream,
+  parseImportEvent,
   startIoImport,
 } from "../ioApi";
 
@@ -157,5 +159,104 @@ describe("ioApi", () => {
       name: "ApiError",
       status: 409,
     });
+  });
+});
+
+/** An import event as the server sends it when an add into the demo dataset ends. */
+const DONE_EVENT = {
+  job_id: "job-1",
+  status: "done",
+  dataset_id: "ds-1",
+  dataset_name: "so100_demo",
+  mode: "add",
+  table_counts: { records: 1, frames: 300 },
+  records: 1,
+  error: null,
+  at: 1796000000.5,
+};
+
+describe("parseImportEvent", () => {
+  it("reads an event the server sends", () => {
+    expect(parseImportEvent(JSON.stringify(DONE_EVENT))).toEqual(DONE_EVENT);
+  });
+
+  it("reads a failure with its reason, before the dataset has an id", () => {
+    const failed = {
+      ...DONE_EVENT,
+      status: "error",
+      dataset_id: null,
+      table_counts: {},
+      records: null,
+      error: "Dataset 'so100_demo' is being written by another process.",
+    };
+
+    expect(parseImportEvent(JSON.stringify(failed))).toEqual(failed);
+  });
+
+  it.each([
+    ["not JSON", "{oops"],
+    ["not an object", '"done"'],
+    ["a list", "[]"],
+    ["null", "null"],
+    ["no job", JSON.stringify({ ...DONE_EVENT, job_id: undefined })],
+    ["an empty job", JSON.stringify({ ...DONE_EVENT, job_id: "" })],
+    ["a job that is no string", JSON.stringify({ ...DONE_EVENT, job_id: 7 })],
+    ["no state", JSON.stringify({ ...DONE_EVENT, status: undefined })],
+    ["a state no import reports", JSON.stringify({ ...DONE_EVENT, status: "pending" })],
+  ])("finds an event with %s malformed", (_case, data) => {
+    expect(parseImportEvent(data)).toBeNull();
+  });
+
+  it("reads a field of an unexpected type as unknown, and keeps the event", () => {
+    const odd = {
+      job_id: "job-1",
+      status: "done",
+      dataset_id: 12,
+      dataset_name: "",
+      mode: "append",
+      table_counts: { records: 2, frames: "many", views: -1, media: 1.5 },
+      records: "two",
+      error: { message: "no" },
+      at: "yesterday",
+    };
+
+    expect(parseImportEvent(JSON.stringify(odd))).toEqual({
+      job_id: "job-1",
+      status: "done",
+      dataset_id: null,
+      dataset_name: null,
+      mode: null,
+      table_counts: { records: 2 },
+      records: 2,
+      error: null,
+      at: null,
+    });
+  });
+
+  it("reads no counts where the event has none", () => {
+    const bare = { job_id: "job-1", status: "running" };
+
+    expect(parseImportEvent(JSON.stringify(bare))).toMatchObject({
+      table_counts: {},
+      records: null,
+    });
+  });
+});
+
+describe("openImportEventStream", () => {
+  it("follows the server's import events", () => {
+    const opened: string[] = [];
+    vi.stubGlobal(
+      "EventSource",
+      class {
+        constructor(url: string) {
+          opened.push(url);
+        }
+      },
+    );
+
+    openImportEventStream();
+
+    expect(opened).toEqual(["/io/events"]);
   });
 });
