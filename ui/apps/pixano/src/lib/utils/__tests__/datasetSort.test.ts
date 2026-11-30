@@ -6,7 +6,7 @@ License: CECILL-C
 
 import { describe, expect, it } from "vitest";
 
-import { sortDatasets } from "$lib/utils/datasetSort";
+import { filterDatasets, sortDatasets } from "$lib/utils/datasetSort";
 
 const ds = (name: string, creation_date: string) => ({ name, creation_date });
 
@@ -47,5 +47,30 @@ describe("sortDatasets", () => {
     const input = [ds("b", ""), ds("a", "")];
     sortDatasets(input, "name");
     expect(input.map((d) => d.name)).toEqual(["b", "a"]);
+  });
+});
+
+describe("filterDatasets", () => {
+  const library = [ds("SO100_demo", ""), ds("koch_pick", ""), ds("so100_rehearsal", "")];
+
+  it("keeps the datasets whose name holds the search text, ignoring case", () => {
+    expect(filterDatasets(library, "so100").map((d) => d.name)).toEqual([
+      "SO100_demo",
+      "so100_rehearsal",
+    ]);
+  });
+
+  it("keeps every dataset for no text", () => {
+    expect(filterDatasets(library, "")).toEqual(library);
+  });
+
+  it("applies to a list read again, as one an import adds to", () => {
+    // The search box keeps its text while the list is replaced: the new list is searched too.
+    const readAgain = [...library, ds("so100_new", "2026-12-01T00:00:00+00:00")];
+    expect(filterDatasets(readAgain, "SO100").map((d) => d.name)).toEqual([
+      "SO100_demo",
+      "so100_rehearsal",
+      "so100_new",
+    ]);
   });
 });

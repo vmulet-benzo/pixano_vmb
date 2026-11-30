@@ -158,11 +158,12 @@ License: CECILL-C
   // Active filters, parsed from the URL-sourced tokens.
   const activeFilters = $derived(parseFilters(filters));
 
-  // Local, editable copy of the search box; re-synced when the URL changes.
-  let searchInput = $state("");
-  $effect(() => {
-    searchInput = q;
-  });
+  // Local, editable copy of the search box: typing overrides it, and it follows the URL's query
+  // again when that query changes — only then. The explorer reads its data again on its own once an
+  // import ends, which hands this bar the same query in new data: `urlQuery`, a string, tells its
+  // readers of a new value only, so a query being typed stays.
+  const urlQuery = $derived(q);
+  let searchInput = $derived(urlQuery);
 
   // Editor state: null = closed, -1 = adding, >=0 = editing that filter.
   let editorIndex = $state<number | null>(null);

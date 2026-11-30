@@ -12,13 +12,19 @@ License: CECILL-C
   import pixanoFavicon from "../assets/favicon.ico";
   import InferenceStatusChip from "../components/inference/InferenceStatusChip.svelte";
   import DatasetHeader from "../components/layout/DatasetHeader.svelte";
+  import ImportNotices from "../components/layout/ImportNotices.svelte";
   import UnsavedChangesGuard from "../components/layout/UnsavedChangesGuard.svelte";
   import ImportJobsTray from "../components/library/import-wizard/ImportJobsTray.svelte";
   import type { LayoutProps } from "./$types";
-  import { page } from "$app/state";
+  import { invalidateAll } from "$app/navigation";
+  import { navigating, page } from "$app/state";
   import { pixanoLogo } from "$lib/assets";
   import { datasetsStore, themeMode, toggleTheme } from "$lib/stores/appStores.svelte";
+  import { importEventsStore, type ImportSignal } from "$lib/stores/importEventsStore";
+  import { importJobsStore } from "$lib/stores/importJobsStore.svelte";
+  import { importNotices } from "$lib/stores/importNoticesStore.svelte";
   import { getEffectProbeSnapshot, IconButton, ThemeToggle } from "$lib/ui";
+  import { retriesErrorPage } from "$lib/utils/importRefresh";
   import { navigateToRoute } from "$lib/utils/navigation";
   import { switchToNewUi } from "$lib/utils/uiVersion";
 
@@ -63,6 +69,35 @@ License: CECILL-C
   $effect(() => {
     window.addEventListener("error", handleEffectDepthExceeded);
     return () => window.removeEventListener("error", handleEffectDepthExceeded);
+  });
+
+  /** Say how an import ended, unless the import tray says it already: this tab's wizard started it. */
+  function showImportNotice(signal: ImportSignal) {
+    if (signal.type !== "import") return;
+    if (importJobsStore.value.some((entry) => entry.jobId === signal.event.job_id)) return;
+    importNotices.show(signal.event);
+  }
+
+  /**
+   * Try the loads of the error page shown again once an import may have made them readable: the
+   * page that failed to read its data again after an import took its own subscription with it.
+   */
+  function retryErrorPage(signal: ImportSignal) {
+    if (retriesErrorPage(signal, page.error !== null, navigating.to !== null)) void invalidateAll();
+  }
+
+  // One stream of import events for the whole tab, from the first page shown to the app's end —
+  // open while the tab is in sight, which the store sees to: the pages that show what an import
+  // changes subscribe to it.
+  $effect(() => {
+    importEventsStore.start();
+    const stopNotices = importEventsStore.subscribe(showImportNotice);
+    const stopRetries = importEventsStore.subscribe(retryErrorPage);
+    return () => {
+      stopRetries();
+      stopNotices();
+      importEventsStore.stop();
+    };
   });
 
   async function navigateToHome() {
@@ -124,5 +159,6 @@ License: CECILL-C
   </div>
 
   <ImportJobsTray />
+  <ImportNotices notices={importNotices.items} onDismiss={(id) => importNotices.dismiss(id)} />
   <UnsavedChangesGuard />
 </Tooltip.Provider>

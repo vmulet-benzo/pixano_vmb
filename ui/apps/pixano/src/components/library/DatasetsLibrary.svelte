@@ -21,7 +21,7 @@ License: CECILL-C
   } from "$lib/stores/workspaceStores.svelte";
   import type { DatasetInfo } from "$lib/ui";
   import { icons, Tabs } from "$lib/ui";
-  import { sortDatasets } from "$lib/utils/datasetSort";
+  import { filterDatasets, sortDatasets } from "$lib/utils/datasetSort";
   import { getExplorerRoute } from "$lib/utils/routes";
 
   /**
@@ -72,7 +72,7 @@ License: CECILL-C
 
   const allDatasets = $derived(datasetsStore.value);
 
-  const filteredDatasets = $derived(allDatasets.filter((d) => !d.isFiltered));
+  const filteredDatasets = $derived(filterDatasets(allDatasets, datasetFilter.value));
 
   const sortedDatasets = $derived(sortDatasets(filteredDatasets, datasetSortMode.value));
 
@@ -96,12 +96,6 @@ License: CECILL-C
   const handleSearch = (e: Event) => {
     const target = e.currentTarget as HTMLInputElement;
     datasetFilter.value = target.value;
-    datasetsStore.update((value = []) =>
-      value.map((dataset) => ({
-        ...dataset,
-        isFiltered: !dataset.name.toLocaleLowerCase().includes(target.value.toLocaleLowerCase()),
-      })),
-    );
   };
 
   const tabTriggerClass =

@@ -4,7 +4,7 @@ Author : pixano@cea.fr
 License: CECILL-C
 -------------------------------------*/
 
-/** The library page's dataset ordering. */
+/** The library page's dataset ordering and search. */
 
 export type DatasetSortMode = "name" | "creation_date";
 
@@ -29,4 +29,16 @@ export function sortDatasets<T extends SortableDataset>(list: T[], mode: Dataset
     if (!b.creation_date) return -1;
     return b.creation_date.localeCompare(a.creation_date);
   });
+}
+
+/**
+ * The datasets whose name holds the library's search text, ignoring case: all of them for no text.
+ *
+ * Worked out from the text each time, rather than flagged on the datasets: the list is replaced
+ * each time it is read again — once an import ends — and flags set on the one before would go
+ * with it, leaving the search box's text applied to nothing.
+ */
+export function filterDatasets<T extends { name: string }>(list: T[], text: string): T[] {
+  const searched = text.toLocaleLowerCase();
+  return list.filter((dataset) => dataset.name.toLocaleLowerCase().includes(searched));
 }

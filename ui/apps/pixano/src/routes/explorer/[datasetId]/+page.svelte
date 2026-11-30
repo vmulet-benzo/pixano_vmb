@@ -9,6 +9,8 @@ License: CECILL-C
   import type { PageProps } from "./$types";
   import { goto } from "$app/navigation";
   import { page } from "$app/state";
+  import { changesDataset } from "$lib/utils/importRefresh";
+  import { refreshOnImport } from "$lib/utils/refreshOnImport.svelte";
   import { isReviewedWorkspace } from "$lib/utils/reviewStatus";
   import {
     getExplorerRoute,
@@ -19,6 +21,10 @@ License: CECILL-C
   } from "$lib/utils/routes";
 
   let { data }: PageProps = $props();
+
+  // Records an import added to this dataset show without a reload, on the page, sort and filters
+  // the URL keeps — the total and the filters' values too, which the layout above reads.
+  refreshOnImport((signal) => changesDataset(signal, data.dataset.id));
 
   function updateSearchParams(updates: Record<string, string | string[] | undefined>) {
     const params = getRouteSearchParams(page.url);
