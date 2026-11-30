@@ -509,7 +509,8 @@ retarde pas l'enregistrement en direct, et ses épisodes sont abandonnés après
   doublon. **Si l'erreur revient sur un autre port**, c'est le sshd du robot qui refuse les tunnels inverses :
   regarder `AllowTcpForwarding` (il faut `yes` ou `remote`), `DisableForwarding` et `PermitListen` dans sa
   configuration (`ssh pixano@robot 'grep -iE "forwarding|permitlisten" /etc/ssh/sshd_config
-  /etc/ssh/sshd_config.d/*'`). Sans droit de la changer : le watcher v1 (rsync, F5), qui n'a besoin que de SSH.
+  /etc/ssh/sshd_config.d/*'`). Sans droit de la changer : le watcher v1, qui n'a besoin que de SSH (dernier
+  point).
 - **La session SSH du notifier tombe** (terminal 3) : le notifier s'arrête avec elle. Relancer la même
   commande : il reprend où il en était, rien n'est envoyé deux fois, et un import en cours au moment de l'arrêt
   est retrouvé (sa fin est relue une fois), pas renvoyé. Pour qu'il survive à la session :
@@ -523,7 +524,17 @@ retarde pas l'enregistrement en direct, et ses épisodes sont abandonnés après
   Un dataset supprimé alors que le journal le connaît est recréé avec tous les épisodes (ligne `missing`).
   Dans les deux cas, le notifier renvoie **tout ce qui est encore sous `--watch`** : pour ne pas mêler
   l'ancien enregistrement au nouveau, le déplacer, ou donner à `--watch` un dossier neuf.
-- **En dernier recours** : le watcher v1 (rsync, F5) marche toujours, sans rien sur le robot.
+- **En dernier recours** : le watcher v1 marche toujours, sans rien sur le robot, et **contre le Pixano de
+  ce worktree il ne demande pas de F5** : ses imports passent par le même serveur, qui en annonce la fin à
+  l'interface. Seule la détection redevient une boucle (rsync toutes les 3 s, depuis le Mac). Vérifié le
+  30 novembre dans un Chrome sans interface : chaque épisode apparaît seul dans l'explorateur ouvert, environ
+  2 s après sa sauvegarde. Pixano reste lancé ; arrêter le notifier, puis, dans un nouveau terminal, avec un
+  nouveau dataset (le journal du notifier reste sur le robot, celui du watcher dans son miroir) :
+
+  ```sh
+  uv run python demo/acquisition/watch_rsync.py --source pixano@robot:/chemin/enregistrement \
+      --mirror ~/pixano-demo-mirror --pixano http://127.0.0.1:7492 --dataset robot_demo_v1
+  ```
 
 ### Répéter sur le Mac seul (v2)
 
