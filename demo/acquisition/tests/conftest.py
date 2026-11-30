@@ -8,7 +8,10 @@
 
 The LeRobot folders are real recordings: ``simulate_acquisition.py --record`` wrote them with the LeRobot
 library itself (lerobot 0.3.3 for v2.1, lerobot 0.7.0 for v3.0), two episodes of 15 frames from two cameras,
-kept as archives in ``recordings/``. The Pixano server is the real application, served on a free local port.
+kept as archives in ``recordings/``. A third one, recorded by lerobot 0.7.0 with ``--finalize-each-episode``
+(three episodes of 10 frames), has one data file, one episode list file and one video per camera for each
+episode. The Pixano server is the real application, served on a free local port: in a thread of the test
+process (`running_pixano`), or in a process of its own (`pixano_process`) when a test kills it.
 """
 
 from __future__ import annotations
@@ -16,11 +19,15 @@ from __future__ import annotations
 import os
 import shutil
 import socket
+import subprocess
 import sys
 import tarfile
 import threading
 import time
+import urllib.error
+import urllib.request
 from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -34,6 +41,7 @@ sys.path.insert(0, str(KIT_DIR))
 
 V21_NAME = "recording_v21"
 V30_NAME = "recording_v30"
+V30_EACH_NAME = "recording_v30_each"
 RECORDED_EPISODES = [0, 1]
 RECORDED_FRAMES = 15
 CAMERAS = ("front", "wrist")
@@ -41,6 +49,9 @@ LOCALHOST = "127.0.0.1"
 SERVER_START_SECONDS = 30.0
 SERVER_STOP_SECONDS = 10.0
 SERVER_POLL_SECONDS = 0.05
+# `pixano server run`, from the environment that runs the tests.
+PIXANO_COMMAND = Path(sys.executable).with_name("pixano")
+PROCESS_LOG_TAIL_CHARS = 3000
 # The bytes of a parquet file's end: its footer length and the closing magic, written when the file closes.
 PARQUET_TAIL_BYTES = 8
 
@@ -60,6 +71,9 @@ needs_ffmpeg = pytest.mark.skipif(
     reason="the LeRobot import extracts frames with ffmpeg and ffprobe",
 )
 needs_rsync = pytest.mark.skipif(shutil.which("rsync") is None, reason="the watcher copies with rsync")
+needs_pixano_command = pytest.mark.skipif(
+    not PIXANO_COMMAND.is_file(), reason=f"{PIXANO_COMMAND} is not there: run the tests with uv run pytest"
+)
 
 
 def extract_recording(name: str, destination: Path) -> Path:
@@ -106,18 +120,20 @@ def _free_port() -> int:
         return int(probe.getsockname()[1])
 
 
-@pytest.fixture()
-def live_pixano(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[LivePixano]:
-    """The Pixano application on a free local port, over a fresh data directory."""
+@contextmanager
+def running_pixano(data_dir: Path, port: int) -> Iterator[LivePixano]:
+    """The Pixano application on ``port``, over ``data_dir``, until the block ends.
+
+    It stops as ``pixano server run`` does: the import event streams end first, so that a client following
+    them sees its stream end. Started again on the same port and data directory, it is a Pixano restart.
+    """
     import uvicorn
 
     from pixano.api.main import create_app
+    from pixano.api.serve import GRACEFUL_SHUTDOWN_TIMEOUT_S, EventStreamEndingServer
     from pixano.api.settings import Settings, get_settings
 
-    for name in DEPLOYMENT_VARIABLES:
-        monkeypatch.delenv(name, raising=False)
-    data_dir = tmp_path / "pixano-data"
-    (data_dir / "library").mkdir(parents=True)
+    (data_dir / "library").mkdir(parents=True, exist_ok=True)
     # Every folder the application derives from its data directory, named: models/ would otherwise default
     # to the working directory, and the arguments win over a LIBRARY_DIR or MODELS_DIR in the environment.
     settings = Settings(
@@ -125,8 +141,10 @@ def live_pixano(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Liv
     )
     app = create_app(settings)
     app.dependency_overrides[get_settings] = lambda: settings
-    port = _free_port()
-    server = uvicorn.Server(uvicorn.Config(app, host=LOCALHOST, port=port, log_level="warning"))
+    config = uvicorn.Config(
+        app, host=LOCALHOST, port=port, log_level="warning", timeout_graceful_shutdown=GRACEFUL_SHUTDOWN_TIMEOUT_S
+    )
+    server = EventStreamEndingServer(config)
     thread = threading.Thread(target=server.run, daemon=True)
     thread.start()
     deadline = time.monotonic() + SERVER_START_SECONDS
@@ -139,3 +157,53 @@ def live_pixano(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Liv
     finally:
         server.should_exit = True
         thread.join(SERVER_STOP_SECONDS)
+
+
+@contextmanager
+def pixano_process(
+    data_dir: Path, port: int, environment: dict[str, str] | None = None
+) -> Iterator[subprocess.Popen[bytes]]:
+    """``pixano server run`` on ``port``, over ``data_dir``, in a process of its own, until the block ends.
+
+    A test can kill it (SIGKILL) in the middle of an import: started again over the same data directory, it
+    turns that import interrupted, which a server in the test process cannot show (its process never dies).
+    Its output goes to ``pixano-<port>.log`` next to the data directory.
+
+    Raises:
+        RuntimeError: The server did not answer within SERVER_START_SECONDS.
+    """
+    (data_dir / "library").mkdir(parents=True, exist_ok=True)
+    url = f"http://{LOCALHOST}:{port}"
+    log_path = data_dir.parent / f"pixano-{port}.log"
+    command = [str(PIXANO_COMMAND), "server", "run", str(data_dir), "--host", LOCALHOST, "--port", str(port)]
+    with log_path.open("ab") as log_file:
+        process = subprocess.Popen(command, stdout=log_file, stderr=subprocess.STDOUT, env=environment)
+        try:
+            deadline = time.monotonic() + SERVER_START_SECONDS
+            while not _answers(url):
+                if time.monotonic() > deadline or process.poll() is not None:
+                    tail = log_path.read_text(encoding="utf-8", errors="replace")[-PROCESS_LOG_TAIL_CHARS:]
+                    raise RuntimeError(f"The test Pixano process did not start:\n{tail}")
+                time.sleep(SERVER_POLL_SECONDS)
+            yield process
+        finally:
+            if process.poll() is None:
+                process.kill()
+            process.wait(SERVER_STOP_SECONDS)
+
+
+def _answers(url: str) -> bool:
+    try:
+        with urllib.request.urlopen(f"{url}/datasets", timeout=SERVER_STOP_SECONDS):
+            return True
+    except (urllib.error.URLError, ConnectionError, TimeoutError):
+        return False
+
+
+@pytest.fixture()
+def live_pixano(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[LivePixano]:
+    """The Pixano application on a free local port, over a fresh data directory."""
+    for name in DEPLOYMENT_VARIABLES:
+        monkeypatch.delenv(name, raising=False)
+    with running_pixano(tmp_path / "pixano-data", _free_port()) as live:
+        yield live
