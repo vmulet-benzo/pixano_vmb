@@ -4,6 +4,7 @@
 # License: CECILL-C
 # =====================================
 
+import logging
 import sqlite3
 import threading
 import time
@@ -22,6 +23,7 @@ from pixano.datasets.io.jobs import (
     NO_OUTCOME,
     NO_STARTER,
     FollowUp,
+    JobRecord,
     JobRunner,
     JobStore,
     _add_missing_columns,
@@ -505,6 +507,83 @@ class TestJobRunner:
         final = store.get_job(job.id)
         assert final.status == "done", final.error
         assert starter.calls == [(final.dataset, [EMBEDDINGS])]
+
+
+# The longest a test of the listener waits for the runner to end an import of a few images: past it,
+# what was heard is checked as it stands, and the test fails rather than hold.
+IMPORT_END_TIMEOUT_S = 60.0
+
+
+class TestTheImportListener:
+    """The runner tells its listener of each change of an import's status, with the job as stored."""
+
+    @staticmethod
+    def _runner(tmp_path: Path, listener) -> tuple[JobStore, JobRunner]:
+        (tmp_path / "library").mkdir(exist_ok=True)
+        store = JobStore.for_data_dir(tmp_path)
+        return store, JobRunner(store, tmp_path, import_listener=listener)
+
+    def test_an_import_that_ends_done_is_heard_running_then_done(self, tmp_path: Path):
+        heard: list[JobRecord] = []
+        store, runner = self._runner(tmp_path, heard.append)
+
+        job = runner.submit_import(str(_image_source(tmp_path)), IMAGE_SPEC)
+        runner.join(timeout=IMPORT_END_TIMEOUT_S)
+
+        assert [(record.id, record.status) for record in heard] == [(job.id, "running"), (job.id, "done")]
+        done = heard[-1]
+        assert done == store.get_job(job.id), "the job as stored after the change"
+        assert done.dataset and done.progress["table_counts"]["records"] == 2
+
+    def test_an_import_that_ends_in_error_is_heard_running_then_in_error(self, tmp_path: Path):
+        heard: list[JobRecord] = []
+        _, runner = self._runner(tmp_path, heard.append)
+
+        job = runner.submit_import(str(tmp_path / "missing_source"), {"format": "pixano_jsonl"})
+        runner.join(timeout=IMPORT_END_TIMEOUT_S)
+
+        assert [(record.id, record.status) for record in heard] == [(job.id, "running"), (job.id, "error")]
+        assert heard[-1].error["message"]
+
+    def test_a_preparation_that_fails_is_heard_as_an_error_at_once(self, tmp_path: Path):
+        """The legacy alias prepares its source on the job's thread: its failure never runs the import."""
+        heard: list[JobRecord] = []
+        _, runner = self._runner(tmp_path, heard.append)
+
+        def prepare() -> tuple[str, dict]:
+            raise RuntimeError("no frame could be extracted")
+
+        job = runner.submit_import(str(tmp_path), IMAGE_SPEC, prepare=prepare)
+        runner.join(timeout=IMPORT_END_TIMEOUT_S)
+
+        assert [(record.id, record.status) for record in heard] == [(job.id, "error")]
+        assert heard[0].error["message"] == "no frame could be extracted"
+
+    def test_an_import_cancelled_before_it_ran_is_heard_cancelled(self, tmp_path: Path):
+        heard: list[JobRecord] = []
+        store, runner = self._runner(tmp_path, heard.append)
+        job = store.create_job("import")
+        store.request_cancel(job.id)
+
+        runner._run_import(job.id, str(_image_source(tmp_path)), IMAGE_SPEC, "")
+
+        assert [(record.id, record.status) for record in heard] == [(job.id, "cancelled")]
+
+    def test_a_listener_that_fails_never_fails_the_import(self, tmp_path: Path, caplog: pytest.LogCaptureFixture):
+        def failing(job: JobRecord) -> None:
+            raise RuntimeError("the listener broke")
+
+        store, runner = self._runner(tmp_path, failing)
+
+        with caplog.at_level(logging.WARNING, logger="pixano.datasets.io.jobs"):
+            job = runner.submit_import(str(_image_source(tmp_path)), IMAGE_SPEC)
+            runner.join(timeout=IMPORT_END_TIMEOUT_S)
+
+        final = store.get_job(job.id)
+        assert final.status == "done", final.error
+        failures = [record for record in caplog.records if record.getMessage().startswith("the listener")]
+        assert len(failures) == 2, "logged at running and at done"
+        assert all(job.id in record.getMessage() and record.exc_info for record in failures)
 
 
 class TestBootRecover:

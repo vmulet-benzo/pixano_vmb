@@ -17,6 +17,13 @@ An import job also keeps its follow-ups: the processing jobs to queue once it is
 done, such as the embeddings of what it imported. This module knows nothing of
 the processing queue: whoever runs the import hands it a starter, which queues
 them, and the outcome of each is kept with the job.
+
+Whoever runs the imports may also hand the runner a listener, told of each
+change the runner makes to an import job's status: to running, done, error or
+cancelled. The store's own changes are not told: a job cancelled while it waits
+is told when the runner reaches it, and one cancelled while interrupted, which
+no runner runs, is never told. This module knows nothing of who hears it: the
+API streams it to browsers.
 """
 
 from __future__ import annotations
@@ -491,10 +498,22 @@ class _CallbackSink(ProgressSink):
         pass
 
 
+ImportListener = Callable[[JobRecord], None]
+"""Told of an import job each time the runner changes its status to running, done, error or cancelled:
+given the job as its store holds it after the change, on the thread that runs the import. A job
+cancelled while it waits is told when the runner reaches it; one cancelled while interrupted never."""
+
+
 class JobRunner:
     """Single-worker job executor: one import/export at a time, cooperatively cancellable."""
 
-    def __init__(self, store: JobStore, data_dir: Path, follow_up_starter: FollowUpStarter | None = None):
+    def __init__(
+        self,
+        store: JobStore,
+        data_dir: Path,
+        follow_up_starter: FollowUpStarter | None = None,
+        import_listener: ImportListener | None = None,
+    ):
         """Bind the runner to a store and data directory.
 
         Args:
@@ -502,12 +521,30 @@ class JobRunner:
             data_dir: The Pixano data directory imports write into.
             follow_up_starter: What queues an import's follow-ups once it is done. Without it, they
                 are recorded as not queued.
+            import_listener: What is told of each change the runner makes to an import job's status:
+                to running, done, error or cancelled (see `ImportListener`). One that fails is
+                logged, and the import goes on.
         """
         self.store = store
         self.data_dir = Path(data_dir)
         self._follow_up_starter = follow_up_starter
+        self._import_listener = import_listener
         self._lock = threading.Lock()
         self._threads: list[threading.Thread] = []
+
+    def _notify_import_listener(self, job_id: str) -> None:
+        """Tell the listener of an import job's status, as stored now.
+
+        Never raises: an import is never failed by whoever listens to it.
+        """
+        if self._import_listener is None:
+            return
+        try:
+            job = self.store.get_job(job_id)
+            if job is not None:
+                self._import_listener(job)
+        except Exception:  # noqa: BLE001 - logged, and the import goes on
+            logger.warning("the listener of import job %s failed", job_id, exc_info=True)
 
     def submit_import(
         self,
@@ -546,6 +583,7 @@ class JobRunner:
                     self.store.update_job(job.id, spec={**payload, "__source": resolved_source})
                 except Exception as error:  # noqa: BLE001 - surfaced on the job record
                     self.store.update_job(job.id, status="error", error={"message": str(error)})
+                    self._notify_import_listener(job.id)
                     return
             self._run_import(job.id, resolved_source, payload, plan_id)
 
@@ -597,9 +635,11 @@ class JobRunner:
         with self._lock:  # concurrency 1: imports serialize
             if self.store.cancel_requested(job_id):
                 self.store.update_job(job_id, status="cancelled")
+                self._notify_import_listener(job_id)
                 self._discard_upload_source(source)
                 return
             self.store.update_job(job_id, status="running", pid=os.getpid(), heartbeat=time.time())
+            self._notify_import_listener(job_id)
             try:
                 spec = ImportSpec.model_validate({k: v for k, v in spec_payload.items() if k != "__source"})
                 plan = None
@@ -637,6 +677,7 @@ class JobRunner:
                     progress={"phase": "done", "table_counts": result.table_counts, "final": True},
                     follow_ups=follow_ups,
                 )
+                self._notify_import_listener(job_id)
                 self._discard_upload_source(source)
             except PixanoDataError as error:
                 cancelled = self.store.cancel_requested(job_id)
@@ -645,6 +686,7 @@ class JobRunner:
                     status="cancelled" if cancelled else "error",
                     error={"type": type(error).__name__, "message": str(error)},
                 )
+                self._notify_import_listener(job_id)
                 if cancelled:  # cancelled imports cannot resume; errored ones keep their upload
                     self._discard_upload_source(source)
             except Exception as error:  # pragma: no cover - defensive
@@ -657,6 +699,7 @@ class JobRunner:
                         "trace": traceback.format_exc()[-2000:],
                     },
                 )
+                self._notify_import_listener(job_id)
 
     def _discard_upload_source(self, source: str) -> None:
         """Remove a staged client upload once its import can never resume again."""
