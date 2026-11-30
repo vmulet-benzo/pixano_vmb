@@ -8,12 +8,16 @@
 
 from __future__ import annotations
 
+import socket
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 import lerobot_folder
 import pixano_http
 import pytest
-from conftest import RECORDED_EPISODES, V21_NAME, LivePixano, _free_port, needs_ffmpeg
+from conftest import LOCALHOST, RECORDED_EPISODES, V21_NAME, LivePixano, _free_port, needs_ffmpeg
 
 from pixano.api.routers.data_io import ImportRequestIO
 from pixano.datasets.io.spec import ImportSpec
@@ -21,6 +25,10 @@ from pixano.datasets.locking import dataset_mutation_lock
 
 
 DATASET = "robot_demo"
+# A server that answers one request with bytes chosen by the test.
+REQUEST_END = b"\r\n\r\n"
+RECEIVE_BYTES = 65536
+ANSWER_SECONDS = 5.0
 
 
 class TestImportRequest:
@@ -124,3 +132,46 @@ def test_no_server_is_unreachable():
     client = pixano_http.PixanoClient(f"http://127.0.0.1:{_free_port()}")
     with pytest.raises(pixano_http.PixanoUnreachableError, match="does not answer"):
         client.list_datasets()
+
+
+@contextmanager
+def answering_once(answer: bytes) -> Iterator[str]:
+    """A server on a free local port that reads one request, sends ``answer`` as it is, and closes; its URL."""
+    listener = socket.create_server((LOCALHOST, 0))
+    listener.settimeout(ANSWER_SECONDS)
+
+    def answer_one_request() -> None:
+        connection, _ = listener.accept()
+        with connection:
+            request = b""
+            while REQUEST_END not in request:
+                received = connection.recv(RECEIVE_BYTES)
+                if not received:
+                    return
+                request += received
+            connection.sendall(answer)
+
+    thread = threading.Thread(target=answer_one_request, daemon=True)
+    thread.start()
+    try:
+        yield f"http://{LOCALHOST}:{listener.getsockname()[1]}"
+    finally:
+        thread.join(ANSWER_SECONDS)
+        listener.close()
+
+
+def test_an_answer_cut_short_is_unreachable():
+    # The tunnel cut, or Pixano killed, in the middle of an answer: a few bytes of the 100 announced.
+    cut = b'HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n[{"id":'
+    with answering_once(cut) as url:
+        with pytest.raises(pixano_http.PixanoUnreachableError, match="does not answer"):
+            pixano_http.PixanoClient(url).list_datasets()
+
+
+def test_an_answer_that_is_not_json_is_unreachable():
+    # Another program answers at the address of the tunnel.
+    body = b"<html>not Pixano</html>"
+    page = b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: %d\r\n\r\n%s" % (len(body), body)
+    with answering_once(page) as url:
+        with pytest.raises(pixano_http.PixanoUnreachableError, match="not JSON"):
+            pixano_http.PixanoClient(url).list_datasets()

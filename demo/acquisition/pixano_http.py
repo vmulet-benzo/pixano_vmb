@@ -7,16 +7,19 @@
 """A small HTTP client for the Pixano routes an acquisition feed needs.
 
 The dataset list, folder uploads, imports and their jobs: ``GET /datasets``, ``POST /io/uploads``,
-``PUT /io/uploads/{upload_id}/files/{path}``, ``POST /io/imports`` and ``GET /io/jobs/{job_id}``.
+``PUT /io/uploads/{upload_id}/files/{path}``, ``DELETE /io/uploads/{upload_id}``, ``POST /io/imports`` and
+``GET /io/jobs/{job_id}``.
 Standard library only (Python 3.10+): the notifier that will run on the acquisition machine reuses it.
 
-Errors are typed: `PixanoUnreachableError` when no server answers, `PixanoRequestError` when the server
-refuses a request (its status and detail kept), `UploadSizeMismatchError` when an uploaded file did not
-arrive whole, `JobWaitTimeoutError` when a job outlasts the wait.
+Errors are typed: `PixanoUnreachableError` when no server answers (or its answer is cut short, or is not
+JSON), `PixanoRequestError` when the server refuses a request (its status and detail kept),
+`UploadSizeMismatchError` when an uploaded file did not arrive whole, `JobWaitTimeoutError` when a job
+outlasts the wait.
 """
 
 from __future__ import annotations
 
+import http.client
 import json
 import time
 import urllib.error
@@ -50,8 +53,11 @@ BINARY_CONTENT_TYPE = "application/octet-stream"
 HTTP_OK = 200
 HTTP_CREATED = 201
 HTTP_ACCEPTED = 202
+HTTP_NO_CONTENT = 204
 HTTP_NOT_FOUND = 404
 ERROR_BODY_MAX_CHARS = 500
+# How much of an answer that is not JSON an error message quotes.
+NOT_JSON_EXCERPT_BYTES = 80
 # The field of an upload's answer that says how many bytes the server stored.
 UPLOAD_BYTES_FIELD = "bytes"
 
@@ -61,7 +67,7 @@ class PixanoError(Exception):
 
 
 class PixanoUnreachableError(PixanoError):
-    """No Pixano server answered at the URL (stopped, wrong port, network down)."""
+    """No Pixano server answered at the URL (stopped, wrong port, network down, an answer cut short)."""
 
 
 class PixanoRequestError(PixanoError):
@@ -234,6 +240,15 @@ class PixanoClient:
             raise UploadSizeMismatchError(f"{relative_path}: sent {size} bytes, the server stored {stored}.")
         return int(stored)
 
+    def delete_upload(self, upload_id: str) -> None:
+        """Discard an upload session and its files.
+
+        The server deletes a session itself once an import of it is done or cancelled; a failed import
+        keeps it, so that the import can resume. A client that submits a fresh upload instead discards
+        the old one.
+        """
+        self._request("DELETE", f"/io/uploads/{_quote(upload_id)}", expected=(HTTP_NO_CONTENT,))
+
     # ------------------------------------------------------------------
     # Imports and jobs
     # ------------------------------------------------------------------
@@ -299,17 +314,36 @@ class PixanoClient:
                 status = response.status
                 raw = response.read()
         except urllib.error.HTTPError as error:
-            raise PixanoRequestError(method, url, error.code, _error_detail(error.read())) from None
-        except (urllib.error.URLError, ConnectionError, TimeoutError) as error:
+            raise PixanoRequestError(method, url, error.code, _error_detail(_read_error_body(error))) from None
+        except (urllib.error.URLError, http.client.HTTPException, ConnectionError, TimeoutError) as error:
+            # http.client.HTTPException: an answer cut short (IncompleteRead: the tunnel cut, Pixano killed), or
+            # no HTTP at all (BadStatusLine).
             reason = getattr(error, "reason", error)
             raise PixanoUnreachableError(f"Pixano does not answer at {self.base_url} ({reason}).") from None
         if status not in expected:
             raise PixanoRequestError(method, url, status, _error_detail(raw))
-        return json.loads(raw) if raw else None
+        if not raw:
+            return None
+        try:
+            return json.loads(raw)
+        except ValueError:
+            # Another program answers at this address (a port taken on the far end of the tunnel).
+            raise PixanoUnreachableError(
+                f"Pixano does not answer at {self.base_url}: {method} {path} answered something that is not JSON "
+                f"({raw[:NOT_JSON_EXCERPT_BYTES]!r})."
+            ) from None
 
 
 def _quote(value: str, safe: str = "") -> str:
     return urllib.parse.quote(value, safe=safe)
+
+
+def _read_error_body(error: urllib.error.HTTPError) -> bytes:
+    """The body of an error answer, or nothing when it was cut short."""
+    try:
+        return error.read()
+    except (http.client.HTTPException, ConnectionError, TimeoutError):
+        return b""
 
 
 def _error_detail(raw: bytes) -> Any:
