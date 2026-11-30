@@ -30,9 +30,9 @@ inscrit dans la copie a déjà ses fichiers sur le robot, et la copie suivante l
 | `simulate_acquisition.py` | Pour répéter sans le robot : rejoue un enregistrement existant, ou enregistre avec la vraie bibliothèque LeRobot. |
 | `tests/` | Les tests (voir la fin). |
 
-Toutes les commandes ci-dessous se lancent **depuis la racine du dépôt** (le worktree
-`demo-acq-v1`). Remplacez `pixano@robot` et `/chemin/enregistrement` par l'utilisateur, la machine et
-le dossier réels.
+Toutes les commandes ci-dessous se lancent **depuis la racine du dépôt** : le worktree `demo-acq-v1`
+ou `demo-acq-v2` pour la v1, **le worktree `demo-acq-v2` seulement pour la v2** (voir sa section).
+Remplacez `pixano@robot` et `/chemin/enregistrement` par l'utilisateur, la machine et le dossier réels.
 
 ## Vérifications de la veille
 
@@ -341,3 +341,259 @@ vidéos) appellent la bibliothèque LeRobot elle-même, et ne tournent que si on
 ```sh
 PIXANO_DEMO_LEROBOT_PYTHON=/chemin/vers/venv-lerobot/bin/python uv run pytest demo/acquisition/tests
 ```
+
+## Version 2 : sans F5, Pixano est prévenu
+
+En v2, plus rien ne tourne en boucle. Le **notifier** tourne sur le robot, à côté de l'enregistrement : le
+noyau du robot le prévient quand LeRobot écrit ses métadonnées (inotify sous Linux), il envoie aussitôt
+l'épisode à Pixano par HTTP, et Pixano le prévient quand l'import est fini (`GET /io/events`). De son côté,
+l'interface suit les mêmes événements : la bibliothèque et l'explorateur se mettent à jour seuls, avec une
+notification. Personne n'appuie sur F5.
+
+```
+robot : LeRobot écrit un épisode ──► notifier (inotify) ──► upload + POST /io/imports ──┐
+          ▲                                                                              │ tunnel SSH
+          └──────── fin de l'import (GET /io/events) ◄───────────────────────────────────┤ (ssh -R)
+Mac   : Pixano ──► GET /io/events ──► navigateur : le nouvel épisode apparaît seul ◄─────┘
+```
+
+Le Mac ouvre un **tunnel SSH inverse** vers le robot : sur le robot, `127.0.0.1:17492` mène à Pixano sur le
+Mac. Pixano reste sur `127.0.0.1` côté Mac, aucun port n'est ouvert sur le réseau, et le robot n'a besoin
+d'aucun accès au Mac en dehors de ce tunnel.
+
+**Toutes les commandes de cette section se lancent depuis la racine du worktree `demo-acq-v2`** (branche
+`demo/acquisition-v2`) : le notifier n'existe que là, et seul le Pixano de cette branche annonce les fins
+d'import (`GET /io/events`). Lancé depuis `demo-acq-v1`, Pixano n'a pas ce flux : le notifier attend sans
+rien envoyer (`waiting for Pixano ...`), et `--check` affiche `FAILED import events`.
+
+### Les fichiers de la v2
+
+| Fichier | Rôle |
+| --- | --- |
+| `notify_episodes.py` | Le notifier, sur le robot. Il surveille le dossier d'enregistrement (un dossier LeRobot, ou un dossier parent d'une session par sous-dossier), attend que le dossier soit calme 0,5 s après une écriture, puis envoie les nouveaux épisodes complets : un upload avec `meta/` et les fichiers de ces épisodes seulement, puis un import (`create` au premier, `add` ensuite, `ids.namespace` = le nom du dossier LeRobot). Il apprend la fin de l'import par `GET /io/events`, et tient un journal : un redémarrage n'envoie rien deux fois. `--check` vérifie tout avant la démo. |
+| `fs_events.py` | Les événements de fichiers sans boucle : inotify (Linux) ou kqueue (macOS), bibliothèque standard seulement. Sans l'un ou l'autre, le notifier refuse de démarrer au lieu de relire le dossier en boucle. |
+| `lerobot_folder.py`, `pixano_http.py`, `watch_rsync.py` | Ceux de la v1 : lecture du dossier LeRobot, client HTTP, et le journal du watcher v1, repris tel quel (même format). |
+
+Sur le robot, il faut **Python 3.10 ou plus** et ces **cinq fichiers** côte à côte, rien d'autre (pyarrow
+seulement pour un enregistrement LeRobot v3).
+
+### Vérifications de la veille (v2)
+
+1. **Python sur le robot** : `ssh pixano@robot python3 --version` (3.10 ou plus). Si `python3` est plus ancien
+   (Ubuntu 20.04, beaucoup de robots ROS), ou s'il lui manque pyarrow pour un enregistrement v3, prendre **le
+   Python de l'environnement LeRobot du robot** : il est en 3.10 ou plus, et il a déjà pyarrow (LeRobot en
+   dépend). On le trouve avec `ssh pixano@robot 'conda env list'` (par exemple
+   `~/miniconda3/envs/lerobot/bin/python`) ou dans le `.venv` du dossier de LeRobot. Il remplace alors
+   `python3` dans **toutes** les commandes du robot ci-dessous. Éviter `python3 -m pip install pyarrow` sur le
+   Python du système : pip y manque souvent (Ubuntu 22.04) ou refuse d'installer
+   (`externally-managed-environment` sous Debian 12 et Ubuntu 24.04).
+2. **Copier les cinq fichiers** sur le robot, depuis la racine du dépôt :
+
+   ```sh
+   ssh pixano@robot mkdir -p pixano-notifier
+   scp demo/acquisition/{notify_episodes,fs_events,lerobot_folder,pixano_http,watch_rsync}.py pixano@robot:pixano-notifier/
+   ```
+
+3. **Pixano sur le Mac** (terminal 1) : `demo/acquisition/start_pixano.sh ~/pixano-demo-data`.
+4. **Le tunnel** (terminal 2, il reste ouvert) :
+
+   ```sh
+   ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 \
+       -R 17492:127.0.0.1:7492 pixano@robot
+   ```
+
+   C'est `ssh -R 17492:127.0.0.1:7492 pixano@robot` avec trois options utiles. `-N` : pas de shell, le terminal
+   ne sert qu'au tunnel. `ExitOnForwardFailure=yes` : si le tunnel ne peut pas s'ouvrir sur le robot (le port
+   17492 encore pris par un ancien tunnel, ou un sshd qui refuse les tunnels : voir « Si quelque chose casse
+   (v2) »), ssh s'arrête avec `Error: remote port forwarding failed for listen port 17492`. Sans cette option,
+   ssh reste ouvert **sans tunnel** et ne dit rien de visible : vu en répétition. `ServerAlive*` : une coupure
+   réseau est détectée en 45 s au plus. Si Pixano tourne sur un autre port que 7492, changer le second nombre.
+5. **La vérification complète, depuis le robot**, tunnel ouvert :
+
+   ```sh
+   ssh pixano@robot python3 pixano-notifier/notify_episodes.py --check --watch /chemin/enregistrement --dataset robot_demo
+   ```
+
+   Il faut quatre lignes `ok` (code de sortie 0) :
+
+   ```
+   ok file events: inotify heard a file written
+   ok folder /chemin/enregistrement: no LeRobot folder yet (the notifier waits for one)
+   ok Pixano answers at http://127.0.0.1:17492 (0 dataset(s))
+   ok import events at http://127.0.0.1:17492/io/events: streaming
+   ```
+
+   `FAILED file events` : inotify n'est pas utilisable (une limite du noyau, `fs.inotify.max_user_instances`).
+   `FAILED Pixano` ou `FAILED import events` : le tunnel n'est pas ouvert, ou Pixano n'est pas lancé, ou c'est
+   un Pixano sans `GET /io/events` (lancer celui de cette branche). Pour un enregistrement v3, la ligne
+   `folder` demande aussi pyarrow (`python3 -c "import pyarrow"` sur le robot).
+
+### La démo, pas à pas (v2)
+
+1. **Pixano** (terminal 1) et **le tunnel** (terminal 2), comme la veille.
+2. **Ouvrir Pixano dans le navigateur** : <http://127.0.0.1:7492>, sur la bibliothèque.
+3. **Lancer le notifier sur le robot** (terminal 3) :
+
+   ```sh
+   ssh -t pixano@robot python3 pixano-notifier/notify_episodes.py --watch /chemin/enregistrement --dataset robot_demo
+   ```
+
+   `-t` fait passer Ctrl-C au notifier, qui s'arrête proprement. Le dossier peut ne pas exister encore : le
+   notifier l'attend. Au démarrage, il envoie d'abord les épisodes complets déjà dans le dossier et pas encore
+   envoyés.
+
+   **`--watch` ne désigne que l'enregistrement de la démo** : le dossier LeRobot que l'enregistrement va créer
+   (il peut ne pas exister encore), ou un dossier parent neuf et vide où le robot créera ses sessions. Tout ce
+   qui est déjà dessous part au démarrage, avant le direct : les épisodes d'une répétition arriveraient dans
+   le dataset de la démo, et une ancienne session d'une autre configuration du robot (autres caméras, autres
+   capteurs) créerait le dataset avec son schéma, puis les épisodes de la démo y échoueraient (`error
+   importing ...`, puis `giving up`).
+4. **Le robot enregistre.** Chaque événement s'affiche sur une ligne (répétition du 30 novembre) :
+
+   ```
+   seen session_01 episode 3: 150 frames, task 'Pick the cube and place it in the box'
+   uploaded session_01 episodes 3: 7 file(s), 0.2 MB in 0.0 s
+   importing session_01 episodes 3: adding to 'robot_demo' (job ea49gpPtFVFw7rukDQiDYq)
+   imported session_01 episodes 3: 1 record(s) in 0.5 s, 1.1 s after LeRobot listed it; 'robot_demo' holds 4 record(s)
+   ```
+
+5. **Ce que voient les collègues, sans F5** : le premier épisode crée le dataset, qui apparaît seul dans la
+   bibliothèque. Dans l'explorateur du dataset, chaque nouvel épisode apparaît seul, environ **1 s après sa
+   sauvegarde** par LeRobot, avec une notification en bas à gauche (« New recording in robot_demo
+   (1 record) »). Ouvrir un épisode : les deux caméras côte à côte, lecture.
+6. **Arrêter** : Ctrl-C dans le terminal 3 (notifier), puis le 2 (tunnel), puis le 1 (Pixano).
+
+**Le dataset vide** (`create_empty_dataset.py`, « initialisation propre ») : il est créé par Python, sans
+import, donc Pixano n'envoie aucun événement et la bibliothèque ne le montre qu'après **un F5**. Ensuite, tout
+arrive seul. Pour n'avoir aucun F5, ne pas le créer : le premier épisode crée le dataset, et la bibliothèque le
+montre seule.
+
+### Ce que disent les lignes (v2)
+
+Les lignes `waiting`, `busy`, `interrupted`, `exists`, `missing`, `replaced`, `recorded again`, `warning`,
+`error importing` et `giving up` ont le même sens qu'en v1 (voir plus haut). Les nouvelles :
+
+| Ligne | Sens | Que faire |
+| --- | --- | --- |
+| `connected to http://127.0.0.1:17492/io/events: ...` | Le notifier suit les fins d'import de Pixano. Il n'envoie rien avant cette ligne. | Rien. |
+| `disconnected from ...: Pixano ended the stream; opening it again` | Pixano s'est arrêté, ou le tunnel est tombé. | Voir « Si le tunnel tombe ». |
+| `unreachable import events at ...: [Errno 111] Connection refused; trying again, every 5 s at most` | Pas de Pixano au bout du tunnel. Le notifier réessaie toutes les 5 s au plus. | Rouvrir le tunnel, relancer Pixano. |
+| `waiting for Pixano at ...: episodes are ready, and go once its import events are connected` | Des épisodes attendent la reconnexion. Ils partent seuls dès la ligne `connected`. | Rien, une fois le tunnel rouvert. |
+| `waiting <dossier>: episode N: <fichier> is being written` | Le fichier de l'épisode vient d'être écrit et grandit peut-être encore (vidéo encodée après l'inscription de l'épisode, `batch_encoding_size` > 1). L'épisode part quand le fichier n'a pas changé depuis 0,5 s. | Rien. |
+| `uploaded <dossier> episodes N: ...` | Les fichiers de l'épisode sont arrivés sur le Mac, octets vérifiés. | Rien. |
+| `error sending <dossier> episodes N: ...` | L'upload a échoué (fichier changé pendant l'envoi, taille différente). Compté comme un échec ; ce dossier réessaie dans 3 s, les autres continuent. | Rien, sauf s'il se répète. |
+| `busy 'robot_demo' is being modified; ... sent again in 2 s` | Comme en v1. La pause double tant que le dataset reste occupé : 2 s, 4 s, puis 5 s. | Rien. |
+| `unreachable Pixano does not answer at ...` | Une requête n'a pas abouti : tunnel coupé, Pixano arrêté, réponse coupée en route, ou un autre programme qui répond à cette adresse. Nouvel essai après 1 s, puis 2 s, 4 s, 5 s au plus, et aussitôt la ligne `connected`. | Comme `unreachable import events`. |
+| `error <Type>: ...; trying again, every 5 s at most` | Une erreur imprévue (dossier illisible, réponse inattendue). Le notifier ne s'arrête pas : il réessaie, 5 s au plus entre deux essais. | Lire le message ; s'il dure, corriger la cause (droits du dossier, par exemple). |
+| `error: another notifier uses ~/.pixano-notifier/notify-robot_demo.json ...` | Un notifier tourne déjà pour ce dataset sur le robot (une autre session SSH). | L'arrêter (`pkill -f notify_episodes.py` sur le robot), ou garder celui-là. |
+| `error: inotify cannot be used on this machine: ...` | Pas d'événements de fichiers : le notifier refuse de démarrer, il ne relit jamais le dossier en boucle. | Lire le message (limite du noyau). En secours : le watcher v1. |
+
+Un dossier dont les imports échouent attend 3 s entre deux essais et passe après les autres dossiers : il ne
+retarde pas l'enregistrement en direct, et ses épisodes sont abandonnés après trois échecs (`giving up`).
+
+### Si quelque chose casse (v2)
+
+- **Le tunnel tombe** : le notifier continue. Il écrit `disconnected` puis `unreachable import events`, et
+  les épisodes enregistrés entre-temps attendent (`waiting for Pixano`). Relancer la commande du tunnel dans le
+  terminal 2 : moins de 5 s plus tard, le notifier écrit `connected` et envoie les épisodes en attente en un
+  seul import. En répétition, avec le tunnel coupé (ssh arrêté) pendant deux épisodes : reconnecté 1 s après
+  la réouverture, les deux épisodes importés ensemble 2 s après, puis les suivants en direct.
+  **Après une coupure du réseau** (Wi-Fi perdu, câble débranché) plutôt qu'un ssh arrêté, rien ne ferme les
+  connexions : le notifier ne s'en aperçoit qu'après 45 s de silence du flux d'événements, et une requête en
+  cours peut attendre jusqu'à 30 s avant d'échouer. Côté Mac, ssh abandonne aussi au bout de 45 s
+  (`ServerAlive*`). Le réseau revenu, relancer le tunnel : tout repart seul, sauf si le robot garde l'ancien
+  port (point suivant).
+- **`remote port forwarding failed for listen port 17492`** : après une coupure brutale du réseau, le sshd du
+  robot peut garder l'ancien tunnel un moment. Prendre un autre port pour le nouveau tunnel (`-R
+  17493:127.0.0.1:7492`) et relancer le notifier avec `--pixano http://127.0.0.1:17493` : le journal évite tout
+  doublon. **Si l'erreur revient sur un autre port**, c'est le sshd du robot qui refuse les tunnels inverses :
+  regarder `AllowTcpForwarding` (il faut `yes` ou `remote`), `DisableForwarding` et `PermitListen` dans sa
+  configuration (`ssh pixano@robot 'grep -iE "forwarding|permitlisten" /etc/ssh/sshd_config
+  /etc/ssh/sshd_config.d/*'`). Sans droit de la changer : le watcher v1 (rsync, F5), qui n'a besoin que de SSH.
+- **La session SSH du notifier tombe** (terminal 3) : le notifier s'arrête avec elle. Relancer la même
+  commande : il reprend où il en était, rien n'est envoyé deux fois, et un import en cours au moment de l'arrêt
+  est retrouvé (sa fin est relue une fois), pas renvoyé. Pour qu'il survive à la session :
+  `ssh pixano@robot 'nohup python3 pixano-notifier/notify_episodes.py --watch /chemin/enregistrement --dataset robot_demo > pixano-notifier/notifier.log 2>&1 &'`,
+  puis `ssh pixano@robot tail -f pixano-notifier/notifier.log` ; l'arrêter avec `pkill -f notify_episodes.py`
+  (dans ce cas Ctrl-C ne l'atteint pas).
+- **Pixano redémarre** : l'import en cours devient `interrupted`, le notifier le renvoie dès que Pixano
+  répond. Le navigateur se reconnecte seul.
+- **Repartir de zéro** : arrêter le notifier, supprimer le dataset dans Pixano **et** le journal du robot
+  (`~/.pixano-notifier/notify-robot_demo.json`). Plus simple : un nouveau `--dataset`, qui a son propre journal.
+  Un dataset supprimé alors que le journal le connaît est recréé avec tous les épisodes (ligne `missing`).
+  Dans les deux cas, le notifier renvoie **tout ce qui est encore sous `--watch`** : pour ne pas mêler
+  l'ancien enregistrement au nouveau, le déplacer, ou donner à `--watch` un dossier neuf.
+- **En dernier recours** : le watcher v1 (rsync, F5) marche toujours, sans rien sur le robot.
+
+### Répéter sur le Mac seul (v2)
+
+Sur macOS, le notifier utilise kqueue : tout se répète sur le Mac, sans robot ni tunnel, avec le Python du Mac
+(3.10 ou plus).
+
+```sh
+demo/acquisition/start_pixano.sh ~/pixano-repetition 7600                                     # terminal 1
+curl -N http://127.0.0.1:7600/io/events                                                       # terminal 2, facultatif
+python3 demo/acquisition/notify_episodes.py --watch /tmp/acq-out --pixano http://127.0.0.1:7600 \
+    --dataset robot_repetition --state-dir /tmp/acq-state                                      # terminal 3
+python3 demo/acquisition/simulate_acquisition.py --replay /chemin/vers/un/enregistrement_v2.1 \
+    --to /tmp/acq-out/session_01 --every 15                                                    # terminal 4
+```
+
+Ou enregistrer avec la vraie bibliothèque LeRobot (terminal 4) :
+`<python avec lerobot> demo/acquisition/simulate_acquisition.py --record --to /tmp/acq-out/session_01 --every 15 --episodes 6 --episode-seconds 5`.
+Dans `curl -N`, chaque épisode donne un événement `running` puis un `done` avec `"records": 1`.
+
+### Ce qu'a montré la répétition v2 (30 novembre)
+
+| Scénario | Résultat | Délai depuis la sauvegarde de l'épisode |
+| --- | --- | --- |
+| Mac (kqueue), LeRobot 0.3.3 (v2.1), 6 épisodes de 150 images toutes les 17 s, notifier arrêté après l'épisode 1 et relancé après la sauvegarde du 2 | 6 sur 6, un `done` par épisode (`records: 1`), 150 images servies par caméra et par épisode, 6 imports au total : rien d'envoyé deux fois | jusqu'à l'événement `done` : 0,97 à 1,22 s ; 2,7 s pour l'épisode enregistré notifier arrêté |
+| Conteneur Linux (inotify, Python 3.10.22), rejeu de cet enregistrement toutes les 10 s dans un dossier du conteneur, vers le Pixano du Mac, notifier relancé en cours | 6 sur 6, idem | jusqu'à l'événement `done` : 0,96 à 1,23 s ; 1,8 s pour l'épisode enregistré notifier arrêté |
+| Conteneur Linux comme « robot », **vrai tunnel `ssh -R`** depuis le Mac, notifier avec son adresse par défaut ; tunnel coupé après l'épisode 1, rouvert après la sauvegarde du 3 | `--check` : 4 `ok` ; épisodes 2 et 3 importés ensemble 2 s après la réouverture, puis 4 et 5 en direct | jusqu'à la ligne `imported` du notifier : 0,9 à 1,2 s en direct |
+| Explorateur ouvert dans Chrome (sans interface), rejeu toutes les 8 s | les enregistrements 2 à 6 apparaissent seuls, sans rechargement ni navigation, notification affichée | jusqu'à l'affichage dans l'explorateur : 1,10 à 1,15 s |
+| Mac, LeRobot 0.7.0 (v3.0) avec `--finalize-each-episode`, 4 épisodes toutes les 12 s | 4 sur 4, un import par épisode : l'upload contient tout `meta/` et les seuls fichiers du nouvel épisode | jusqu'à la ligne `imported` du notifier : 0,9 à 1,4 s |
+| Seconde passe, notifier corrigé. Mac (kqueue), LeRobot 0.3.3 (v2.1), 5 épisodes de 150 images toutes les 17 s, notifier arrêté après l'épisode 1 et relancé après la sauvegarde du 2 | 5 sur 5, un `running` et un `done` par épisode (`records: 1`), 150 images servies par caméra, 5 imports au total ; notifier au repos 25 s : aucune requête | jusqu'à l'événement `done` : 0,92 à 1,23 s ; 1,7 s pour l'épisode enregistré notifier arrêté |
+| LeRobot 0.3.3, `--batch-encoding-size 2`, 4 épisodes toutes les 8 s | `waiting ... not written yet`, puis `waiting ... is being written` pendant l'encodage, puis chaque épisode importé une fois, aucune ligne `error` | jusqu'à la ligne `imported` : 1,0 à 2,0 s après l'inscription de l'épisode |
+| Une ancienne session aux vidéos coupées (`a_broken`, 6 épisodes) à côté de la session en direct (`b_live`, rejeu toutes les 10 s) | `b_live` : 6 sur 6 en direct pendant que `a_broken` échoue (13 imports en échec) puis est abandonnée (`giving up`) | `b_live`, jusqu'à l'événement `done` : 0,90 à 1,00 s |
+| Conteneur Linux (inotify, Python 3.10.22), rejeu toutes les 8 s dans le conteneur, notifier relancé en cours, vers le Pixano du Mac | 6 sur 6, 6 imports au total | jusqu'à l'événement `done` : 0,97 à 1,07 s ; 1,8 s pour l'épisode enregistré notifier arrêté |
+
+### Limites connues (v2)
+
+- **LeRobot v3** : comme en v1, les épisodes n'arrivent qu'au `finalize()`, sauf si le programme
+  d'acquisition finalise après chaque épisode (répété ce soir avec lerobot 0.7.0 : un fichier de données, un
+  fichier d'épisodes et une vidéo par caméra et par épisode, envoyés épisode par épisode). pyarrow est
+  nécessaire : sans lui, le notifier écrit `error <dossier>: ... run the notifier with the Python of the LeRobot
+  environment ...` pour ce dossier, et les autres dossiers continuent. Le Python de l'environnement LeRobot l'a
+  (voir « Vérifications de la veille (v2) »).
+- **Pixano n'entend que ses propres imports** : les événements vivent dans la mémoire du serveur (raccourci de
+  démo, voir `src/pixano/api/io_events.py`). Un import lancé par la ligne de commande n'est pas annoncé.
+- **Chaque import renvoie tout `meta/`** (quelques Ko par épisode, `episodes_stats.jsonl` grossit avec
+  l'enregistrement) : négligeable pour la démo.
+- **`--transport path`** (Pixano lit le dossier lui-même, même machine ou montage NFS, avec `--server-path` pour
+  le chemin vu par Pixano) : Pixano lit alors `meta/episodes.jsonl` en direct ; une ligne en cours d'écriture
+  pendant l'import le fait échouer (réessayé). L'upload, par défaut, n'a pas ce défaut.
+- **Le dataset créé par Python** demande un F5 (voir plus haut).
+- **Les vidéos encodées plus tard** (`batch_encoding_size` > 1) : l'épisode attend que sa vidéo existe
+  (`waiting ... not written yet`), puis qu'elle n'ait pas changé depuis 0,5 s (`waiting ... is being written`) :
+  il part une fois la vidéo finie, sans import en échec. Répété ce soir avec le vrai enregistreur (lerobot
+  0.3.3, `--batch-encoding-size 2`), voir le tableau. Pour la démo, `batch_encoding_size` = 1 (le défaut de
+  LeRobot) reste le plus direct : chaque épisode arrive dès sa sauvegarde.
+
+### Les tests (v2)
+
+```sh
+uv run pytest demo/acquisition/tests
+```
+
+`test_fs_events.py` écrit de vrais fichiers sous kqueue (Mac) et, si Docker et l'image `python:3.10-slim` sont
+là, relance les mêmes tests dans un conteneur Linux jetable (inotify, Python 3.10), qui importe aussi le
+notifier ; sans réseau pour y installer pytest, ce test est sauté. `test_notify_episodes.py` fait tourner le
+notifier contre la vraie application Pixano : un dossier qui grandit, un redémarrage sans doublon, Pixano
+injoignable puis présent, une vidéo écrite après l'inscription de son épisode (copiée d'un coup, ou encodée en
+place pendant une seconde), une session dont les imports échouent à côté de la session en direct, une erreur
+imprévue, un dataset supprimé notifier arrêté, un dataset occupé (pause qui double), un import interrompu,
+Pixano tué (SIGKILL) au milieu d'un import puis relancé (un vrai processus `pixano server run`), un import en
+cours au redémarrage, le transport `path`, des sessions, un dossier v3, un dossier v3 sans pyarrow, la ligne de
+commande arrêtée par SIGTERM. Il vérifie aussi, sur le vrai importeur, qu'un upload qui ne contient que les
+fichiers des nouveaux épisodes (avec tout `meta/`) s'importe, en v2.1 et en v3. `test_pixano_http.py` vérifie
+qu'une réponse coupée en route, ou qui n'est pas du JSON, compte comme un Pixano injoignable.
