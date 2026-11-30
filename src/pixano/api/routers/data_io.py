@@ -16,6 +16,10 @@ the `--importer`/`--info-py` escape hatches are CLI-only (spec Goal 2).
 An import can queue the embeddings job of what it imported, and the statistics
 job of its default statistics, once it is done, on the job queue shared with
 pixano-worker (`pixano.api.jobs.follow_ups`).
+
+Each change that the import runner of this process makes to the status of an
+import is streamed to the browsers that follow `GET /io/events`
+(`pixano.api.io_events`).
 """
 
 import asyncio
@@ -26,13 +30,15 @@ import tempfile
 import threading
 from functools import partial
 from pathlib import Path
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, AsyncIterator, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, ValidationError
 from s3path import S3Path
 
+from pixano.api.io_events import IMPORT_EVENTS, ImportEventHub
 from pixano.api.jobs.follow_ups import (
     EMBEDDINGS_KIND,
     NO_MODEL_SERVED,
@@ -99,7 +105,8 @@ def _runner(settings: Settings) -> tuple[JobStore, JobRunner]:
         if key not in _runners:
             store = JobStore.for_data_dir(data_dir)
             starter = partial(submit_follow_ups, settings.database_url, settings.library_dir)
-            _runners[key] = (store, JobRunner(store, data_dir, follow_up_starter=starter))
+            runner = JobRunner(store, data_dir, follow_up_starter=starter, import_listener=IMPORT_EVENTS.publish_job)
+            _runners[key] = (store, runner)
         return _runners[key]
 
 
@@ -584,6 +591,61 @@ def rollback_job(job_id: str, settings: Annotated[Settings, Depends(get_settings
     job = store.get_job(job_id)
     assert job is not None
     return _job_response(job)
+
+
+# How long a browser waits before it reconnects to a stream that dropped: the stream's first line.
+IMPORT_EVENTS_RETRY_MS = 3000
+
+# The longest a stream stays silent. Past it, a comment goes out, so that a proxy does not close a
+# stream it believes idle, and so that a client that left is noticed.
+IMPORT_EVENTS_KEEP_ALIVE_S = 15.0
+
+_KEEP_ALIVE_COMMENT = ": keep-alive\n\n"
+
+
+async def _import_event_stream(hub: ImportEventHub) -> AsyncIterator[str]:
+    """Serve one stream of import events: the reconnection delay, then each event as it comes.
+
+    The status line and the headers go out first, then the subscription is taken, before the first
+    line: a client that has read that line hears every import that changes status after it. A
+    browser's `open` event fires on the headers, a moment earlier, which is one more reason for a
+    client to refresh once by itself when it connects. The stream ends when the server stops, which
+    ends the hub's subscriptions; when the client leaves first, the server cancels it. Either way,
+    the subscription is closed on the way out.
+    """
+    with hub.subscribe() as events:
+        yield f"retry: {IMPORT_EVENTS_RETRY_MS}\n\n"
+        while True:
+            try:
+                event = await asyncio.wait_for(anext(events), timeout=IMPORT_EVENTS_KEEP_ALIVE_S)
+            except asyncio.TimeoutError:
+                # asyncio.TimeoutError is the built-in TimeoutError only from Python 3.11, and the
+                # project supports 3.10: catching the built-in there would end the stream at the
+                # first silence.
+                yield _KEEP_ALIVE_COMMENT
+                continue
+            except StopAsyncIteration:
+                # The server is stopping: the response ends, so that the server does not wait for it.
+                return
+            yield event.to_sse()
+
+
+@router.get("/events", operation_id="stream_import_events")
+async def stream_import_events() -> StreamingResponse:
+    """Follow the imports this server runs, as Server-Sent Events.
+
+    One `import` event each time the import runner changes a job's status to running, done, error or
+    cancelled, whose JSON payload `pixano.api.io_events.import_event_payload` describes. A job
+    cancelled while it waits is heard when the runner reaches it; one cancelled while interrupted,
+    which no runner runs, is never heard. Only the imports that this process runs are heard, with or
+    without a job queue, and only while the stream is open: nothing is replayed, so a client that
+    reconnects refreshes once by itself. The stream ends when the server stops.
+    """
+    return StreamingResponse(
+        _import_event_stream(IMPORT_EVENTS),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 # ----------------------------------------------------------------------
