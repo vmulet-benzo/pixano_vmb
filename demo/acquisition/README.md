@@ -28,6 +28,7 @@ inscrit dans la copie a déjà ses fichiers sur le robot, et la copie suivante l
 | `lerobot_folder.py` | Lecture d'un dossier LeRobot en cours d'écriture : version, épisodes complets, fichiers de chaque épisode. Bibliothèque standard seulement ; pyarrow est requis pour la v3. |
 | `pixano_http.py` | Petit client HTTP de Pixano (datasets, uploads, imports, jobs). Bibliothèque standard seulement, pour être repris par le notifier v2 sur le robot. |
 | `simulate_acquisition.py` | Pour répéter sans le robot : rejoue un enregistrement existant, ou enregistre avec la vraie bibliothèque LeRobot. |
+| `local_demo.py` | La version locale : Pixano et le notifier sur la machine d'acquisition, lancés par une seule commande, sans SSH (dernière section). |
 | `tests/` | Les tests (voir la fin). |
 
 Toutes les commandes ci-dessous se lancent **depuis la racine du dépôt** : le worktree `demo-acq-v1`
@@ -608,3 +609,143 @@ cours au redémarrage, le transport `path`, des sessions, un dossier v3, un doss
 commande arrêtée par SIGTERM. Il vérifie aussi, sur le vrai importeur, qu'un upload qui ne contient que les
 fichiers des nouveaux épisodes (avec tout `meta/`) s'importe, en v2.1 et en v3. `test_pixano_http.py` vérifie
 qu'une réponse coupée en route, ou qui n'est pas du JSON, compte comme un Pixano injoignable.
+
+## Version locale : Pixano sur la machine d'acquisition, sans SSH
+
+Pixano tourne sur la machine même où LeRobot enregistre. Rien ne passe par SSH : le notifier et Pixano se
+parlent sur cette machine (`127.0.0.1`), et le navigateur s'ouvre sur cette machine, ou depuis le réseau local
+avec `--lan`.
+
+```
+machine d'acquisition :
+  LeRobot écrit un épisode ──► notifier (inotify) ──► upload + POST /io/imports ──► Pixano
+                                   ▲                                                   │
+                                   └──────── fin de l'import (GET /io/events) ◄────────┤
+  navigateur : le nouveau record apparaît seul, prêt à annoter ◄────────────────────────┘
+```
+
+**Pixano est prévenu par une requête HTTP POST.** Le notifier envoie les fichiers de l'épisode
+(`POST /io/uploads`, puis un `PUT` par fichier), puis demande l'import (`POST /io/imports` : `create` au premier
+épisode, `add` ensuite).
+- **Pas de WebSocket** : rien n'a besoin d'un canal ouvert dans les deux sens.
+- **Les Server-Sent Events servent dans l'autre sens** : Pixano annonce la fin de chaque import au navigateur, et
+  au notifier (`GET /io/events`).
+
+**Le notifier envoie ce POST** parce que le logiciel d'acquisition ne signale pas la fin d'un épisode. Le noyau
+le prévient quand LeRobot inscrit l'épisode dans `meta/`, et il ne relit jamais le dossier en boucle.
+
+### Installer sur la machine d'acquisition
+
+Il faut le wheel de Pixano construit depuis cette branche (`uv build --wheel`, les deux interfaces dedans) et
+les fichiers du kit côte à côte dans un même dossier :
+- `local_demo.py`, `notify_episodes.py`, `fs_events.py`, `lerobot_folder.py`, `pixano_http.py`,
+  `watch_rsync.py` ;
+- `simulate_acquisition.py`, pour répéter sans le robot.
+
+Les commandes suivantes ont été vérifiées le 1er décembre, sur `python:3.10-slim`, Ubuntu 22.04 (Python
+3.10.12) et Debian 13 (Python 3.13.5) :
+
+```sh
+sudo apt install python3-venv ffmpeg
+python3 -m venv ~/pixano-demo-venv
+~/pixano-demo-venv/bin/pip install ./pixano-0.9.0.dev0-py3-none-any.whl
+```
+
+- **`python3-venv`** : sans lui, `python3 -m venv` échoue avec `ensurepip is not available`.
+- **`ffmpeg`** (avec ffprobe) : les ffmpeg d'Ubuntu 22.04 (4.4.2) et de Debian 13 (7.1.5) décodent l'AV1 avec
+  libdav1d. Leurs dépendances apportent aussi `libgl1`, dont ffprobe a besoin. OpenCV, lui, n'est pas sur le
+  chemin de la démo.
+- **`pip install`** télécharge environ 289 Mo depuis PyPI ; le venv pèse environ 1 Go. Ni Node, ni PostgreSQL,
+  ni Docker.
+- **Sans internet** sur la machine : sur un poste qui en a, préparer un dossier de wheels pour sa plateforme
+  (par exemple `pip download --only-binary=:all: --platform manylinux_2_28_x86_64 --python-version 310
+  --implementation cp -d wheelhouse pixano-0.9.0.dev0-py3-none-any.whl`), puis sur la machine
+  `pip install --no-index --find-links wheelhouse ./pixano-0.9.0.dev0-py3-none-any.whl`. Vérifié dans un
+  conteneur sans réseau.
+
+### Le lanceur : `local_demo.py`
+
+Une commande démarre Pixano, attend qu'il réponde, puis démarre le notifier pointé sur lui :
+
+```sh
+~/pixano-demo-venv/bin/python local_demo.py --watch /chemin/enregistrement --dataset robot_demo
+```
+
+```
+Pixano is starting (its log: /home/robot/pixano-demo-data-server.log)...
+Pixano: http://127.0.0.1:7492  (open it in a browser on this machine)
+Watching /chemin/enregistrement: each new episode goes to 'robot_demo'. Ctrl-C stops both.
+... watching /chemin/enregistrement (inotify) for 'robot_demo' at http://127.0.0.1:7492, sending by upload (...)
+... connected to http://127.0.0.1:7492/io/events: Pixano tells this notifier when an import ends
+... seen session_01 episode 0: 150 frames, task 'Pick the cube and place it in the box'
+... imported session_01 episodes 0: 1 record(s) in 0.8 s, 1.3 s after LeRobot listed it; 'robot_demo' holds 1 record(s)
+```
+
+- **Le Python** : celui de l'environnement où Pixano est installé. Le lanceur prend la commande `pixano` à côté
+  de ce Python, et lance le notifier avec lui.
+- **Le terminal ne montre que le notifier**, une ligne par étape de chaque épisode. La sortie de Pixano va dans
+  `<dossier de données>-server.log`.
+- **`--data`** : le dossier de données de Pixano. Par défaut `~/pixano-demo-data`, initialisé au premier
+  lancement.
+- **`--lan`** : Pixano répond aussi aux autres machines du réseau local, sans mot de passe. Le lanceur affiche
+  l'adresse à ouvrir.
+- **`--niceness`** (10 par défaut) : Pixano laisse la priorité à l'enregistrement, car l'import extrait les
+  images avec ffmpeg. `0` l'annule.
+- **`--port`** (7492 par défaut) et **`--state-dir`** (le journal du notifier, `~/.pixano-notifier` par défaut).
+- **`LANCE_MEM_POOL_SIZE`**, posé devant la commande, remplace les 2 Gio par défaut (par exemple `4294967296`
+  pour de longs épisodes).
+- **L'arrêt** : Ctrl-C, `kill`, Ctrl-\ ou la fermeture du terminal atteignent le lanceur, qui transmet un SIGTERM
+  à Pixano et au notifier. Un second Ctrl-C ne coupe pas l'arrêt, et ce qui tourne encore après 15 s est tué,
+  avec un message. Sous Linux, les deux s'arrêtent aussi si le lanceur est tué (`kill -9`). Si l'un des deux
+  s'arrête seul, le lanceur arrête l'autre et affiche la fin du journal de Pixano.
+- **Les refus et les avertissements** :
+  - il refuse un port déjà servi ;
+  - il prévient si ffmpeg n'a pas de décodeur AV1 logiciel (libdav1d ou libaom-av1) ;
+  - il ignore un proxy posé dans le shell, comme le notifier.
+
+### Ce qu'on voit (répété le 1er décembre sur Linux, dans un Chrome sans interface)
+
+- **La bibliothèque**, ouverte avant le premier épisode : le dataset y apparaît seul, environ 1,7 s après la
+  sauvegarde, avec la notification « New recording in robot_demo (1 record) ».
+- **L'explorateur** : chaque épisode suivant apparaît seul, 1,3 à 1,5 s après sa sauvegarde. Avec de vrais
+  épisodes LeRobot 0.3.3 de 20 s en 640x480 sur deux caméras, il faut 2,6 à 2,9 s.
+- **Un record s'ouvre dans l'espace de travail vidéo** : les deux caméras défilent avec la ligne de temps.
+  - Les outils sont là : boîte, polygone, polyligne, pinceau.
+  - Une boîte dessinée puis enregistrée est bien en base.
+  - La segmentation et le suivi automatiques sont grisés : ils demandent un serveur d'inférence.
+
+Les points à connaître pour présenter :
+- **Voir le nouvel épisode en premier** : dans l'explorateur, trier par `CREATED AT` décroissant, ou ouvrir
+  `#/explorer/<id>?view=grid&sort=created_at&order=desc`. L'ordre par défaut est celui des ids.
+- **Dessiner une boîte en vidéo** : glisser, puis Entrée (une image clé d'une nouvelle piste), Entrée de nouveau
+  (le formulaire), Confirm, puis Save.
+- **Enregistrer pendant qu'un épisode s'importe** peut afficher un message rouge. Aucune donnée n'a été perdue en
+  six essais :
+  - « Import into robot_demo failed: Dataset is being modified » : le notifier renvoie l'épisode 2 s plus tard,
+    et il arrive ;
+  - un bandeau rouge sur Save : les modifications restent, il suffit de recliquer Save.
+- **Dans l'espace de travail**, le compteur « 2 / 6 » ne suit les nouveaux records qu'au changement de record.
+- **Le disque** : chaque ajout compacte toutes les tables, et les anciennes versions restent. 32 petits épisodes
+  (5,5 Mo d'enregistrements) donnent 684 Mo de données. Pour une longue session, surveiller `df -h` ; un
+  nouveau `--dataset` par session reste petit.
+
+Les règles de `--watch` sont celles de la v2 :
+- **Le dossier** : le dossier LeRobot que l'enregistrement va créer (son `--dataset.root`, ou
+  `~/.cache/huggingface/lerobot/<utilisateur>/<nom>`), ou son parent direct, neuf.
+- **Un niveau seulement** : `~/.cache/huggingface/lerobot` est deux niveaux trop haut, et rien n'arrive.
+- **Ne pas le créer à l'avance**, car LeRobot refuse un dossier qui existe.
+- **Au démarrage**, tout ce qui est déjà dessous est envoyé.
+- **En v3.0**, les épisodes n'arrivent qu'au `finalize()`.
+- **`batch_encoding_size` = 1** donne un épisode à la fois.
+
+### Les tests (version locale)
+
+`test_local_demo.py` fait tourner le vrai lanceur, avec la vraie application et le vrai notifier :
+- un enregistrement copié dans le dossier surveillé est importé ;
+- Ctrl-C arrête tout proprement, bien avant les 15 s du repli : la dernière ligne du notifier et celle de Pixano
+  sont là, aucun processus ne reste ;
+- de même pour SIGTERM, SIGHUP, SIGINT ou SIGQUIT envoyé au seul lanceur, pour un double Ctrl-C, et pour un
+  lanceur démarré avec SIGINT ignoré (`&` dans un script) ;
+- un port déjà servi est refusé, même derrière un proxy ;
+- `--lan` change l'adresse d'écoute ;
+- un ffmpeg sans décodeur AV1 logiciel donne un avertissement.
